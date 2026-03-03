@@ -7,11 +7,20 @@
  *  5. Assemble final PDF with pdf-lib
  *  6. Upload to R2 via signed URL
  *  7. Return the 1-hour download URL
+ *
+ * QA Fixes applied:
+ *  C1 – Object URL revoked on reset (no memory leak)
+ *  C2 – Worker terminated on reset + useEffect cleanup
+ *  C3 – Promise resolved via Map<pageIndex,{resolve,reject}> (no handler race condition)
+ *  C5 – ImageData.data.buffer transferred (not copied) to worker
+ *  A3 – ensureWorker timeout is cleared on resolution
+ *  A4 – reset() reads mode/dpi from a ref (stable callback identity)
+ *  M2 – ensureWorker uses an initializing flag to prevent double-worker creation
  */
 
 "use client";
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppState, ProcessingMode, PageState } from "@/lib/types";
 import { MODE_DEFAULTS, MAX_FILE_SIZE_MB, MAX_PAGES } from "@/lib/types";
 import { assemblePDF } from "@/lib/pdf-assembler";
@@ -40,26 +49,92 @@ export function usePdfProcessor() {
 
     const workerRef = useRef<Worker | null>(null);
     const workerReadyRef = useRef(false);
+    const workerInitializingRef = useRef(false); // M2: prevent double-worker
+    const workerInitResolvers = useRef<{ resolve: (w: Worker) => void; reject: (e: Error) => void }[]>([]);
 
-    /** Initialize the CV worker (lazy) */
+    // C3: Map from pageIndex → {resolve, reject} for clean promise handling
+    const pendingPages = useRef<Map<number, { resolve: (r: { dataUrl: string; width: number; height: number }) => void; reject: (e: Error) => void }>>(new Map());
+
+    // A4: Ref for mode/dpi so reset() callback never changes reference
+    const modeRef = useRef(state.mode);
+    const dpiRef = useRef(state.dpi);
+    modeRef.current = state.mode;
+    dpiRef.current = state.dpi;
+
+    // Shared worker message handler – routes page results to the right promise
+    const setupWorkerMessageHandler = useCallback((w: Worker) => {
+        w.onmessage = (e) => {
+            const msg = e.data;
+            if (msg.type === "OPENCV_READY") {
+                workerReadyRef.current = true;
+                workerInitializingRef.current = false;
+                for (const r of workerInitResolvers.current) r.resolve(w);
+                workerInitResolvers.current = [];
+                return;
+            }
+            // C3: Route page results directly from the map
+            if (msg.type === "PAGE_DONE" || msg.type === "PAGE_ERROR") {
+                const pending = pendingPages.current.get(msg.pageIndex);
+                if (!pending) return;
+                pendingPages.current.delete(msg.pageIndex);
+                if (msg.type === "PAGE_DONE") {
+                    pending.resolve({ dataUrl: msg.dataUrl, width: msg.width, height: msg.height });
+                } else {
+                    pending.reject(new Error(msg.error));
+                }
+            }
+        };
+        w.onerror = (err) => {
+            for (const r of workerInitResolvers.current) r.reject(new Error(err.message));
+            workerInitResolvers.current = [];
+            workerReadyRef.current = false;
+            workerInitializingRef.current = false;
+        };
+    }, []);
+
+    /** Initialize the CV worker (lazy, safe against double-init) */
     const ensureWorker = useCallback((): Promise<Worker> => {
         return new Promise((resolve, reject) => {
+            // Already ready
             if (workerRef.current && workerReadyRef.current) {
                 resolve(workerRef.current);
                 return;
             }
+            // M2: Already initializing, queue up
+            if (workerInitializingRef.current) {
+                workerInitResolvers.current.push({ resolve, reject });
+                return;
+            }
+            // Start initialization
+            workerInitializingRef.current = true;
+            workerInitResolvers.current.push({ resolve, reject });
+
             const w = new Worker("/workers/cv-worker.js");
             workerRef.current = w;
-            w.onmessage = (e) => {
-                if (e.data.type === "OPENCV_READY") {
-                    workerReadyRef.current = true;
-                    resolve(w);
-                }
-            };
-            w.onerror = (err) => reject(new Error(err.message));
-            // 40s timeout for WASM to load
-            setTimeout(() => reject(new Error("OpenCV worker timed out")), 40000);
+            setupWorkerMessageHandler(w);
+
+            // A3: Store timeout ID so we can clear it on success
+            const timeoutId = setTimeout(() => {
+                reject(new Error("OpenCV worker timed out"));
+                workerInitializingRef.current = false;
+            }, 40000);
+
+            // Override the resolve to clear timeout when worker is ready
+            const origResolvers = workerInitResolvers.current;
+            workerInitResolvers.current = origResolvers.map(r => ({
+                resolve: (w: Worker) => { clearTimeout(timeoutId); r.resolve(w); },
+                reject: r.reject,
+            }));
         });
+    }, [setupWorkerMessageHandler]);
+
+    /** C2: Cleanup worker on unmount */
+    useEffect(() => {
+        return () => {
+            workerRef.current?.terminate();
+            workerRef.current = null;
+            workerReadyRef.current = false;
+        };
     }, []);
 
     const setMode = useCallback((mode: ProcessingMode) => {
@@ -70,17 +145,31 @@ export function usePdfProcessor() {
         setState((s) => ({ ...s, dpi }));
     }, []);
 
+    // A4: Uses refs so this callback never changes reference and never causes re-renders
     const reset = useCallback(() => {
-        setState({
-            phase: "idle",
-            fileName: "",
-            pageCount: 0,
-            pages: [],
-            mode: state.mode,
-            dpi: state.dpi,
-            progress: 0,
+        setState((s) => {
+            // C1: Revoke the Object URL to free blob memory before clearing state
+            if (s.downloadUrl && s.downloadUrl.startsWith("blob:")) {
+                URL.revokeObjectURL(s.downloadUrl);
+            }
+            return {
+                phase: "idle",
+                fileName: "",
+                pageCount: 0,
+                pages: [],
+                mode: modeRef.current,
+                dpi: dpiRef.current,
+                progress: 0,
+            };
         });
-    }, [state.mode, state.dpi]);
+        // C2: Terminate the worker so OpenCV WASM memory is freed
+        workerRef.current?.terminate();
+        workerRef.current = null;
+        workerReadyRef.current = false;
+        workerInitializingRef.current = false;
+        workerInitResolvers.current = [];
+        pendingPages.current.clear();
+    }, []); // A4: stable – no dependency on state.*
 
     /** Main processing function */
     const processFile = useCallback(
@@ -131,7 +220,7 @@ export function usePdfProcessor() {
 
                 // ── Ensure OpenCV worker is ready ─────────────────────────────────────
                 const worker = await ensureWorker();
-                const config = { ...MODE_DEFAULTS[state.mode], dpi: state.dpi };
+                const config = { ...MODE_DEFAULTS[modeRef.current], dpi: dpiRef.current };
 
                 // ── Render pages & process sequentially to limit memory usage ─────────
                 const processedPages: { dataUrl: string; width: number; height: number }[] = [];
@@ -147,21 +236,24 @@ export function usePdfProcessor() {
 
                     // Render page to canvas
                     const pdfPage = await pdf.getPage(i + 1);
-                    const scale = state.dpi / 72; // 72 pts/inch → DPI
+                    const scale = dpiRef.current / 72; // 72 pts/inch → DPI
                     const viewport = pdfPage.getViewport({ scale });
                     const canvas = new OffscreenCanvas(viewport.width, viewport.height);
                     const ctx = canvas.getContext("2d")!;
                     await pdfPage.render({ canvasContext: ctx, viewport }).promise;
                     const imageData = ctx.getImageData(0, 0, viewport.width, viewport.height);
 
-                    // Save original thumbnail (only for first 2 pages for preview)
+                    // A1: Generate original thumbnail from OffscreenCanvas directly
                     let originalDataUrl: string | undefined;
                     if (i < 2) {
-                        const tmpCanvas = document.createElement("canvas");
-                        tmpCanvas.width = imageData.width;
-                        tmpCanvas.height = imageData.height;
-                        tmpCanvas.getContext("2d")!.putImageData(imageData, 0, 0);
-                        originalDataUrl = tmpCanvas.toDataURL("image/jpeg", 0.7);
+                        const thumbCanvas = new OffscreenCanvas(viewport.width, viewport.height);
+                        thumbCanvas.getContext("2d")!.putImageData(imageData, 0, 0);
+                        const thumbBlob = await thumbCanvas.convertToBlob({ type: "image/jpeg", quality: 0.7 });
+                        originalDataUrl = await new Promise<string>((res) => {
+                            const reader = new FileReader();
+                            reader.onload = () => res(reader.result as string);
+                            reader.readAsDataURL(thumbBlob);
+                        });
                     }
 
                     // Update status: processing by worker
@@ -172,22 +264,16 @@ export function usePdfProcessor() {
                         ),
                     }));
 
-                    // Send to worker, wait for result
+                    // C5: Transfer the ArrayBuffer to avoid copying it (zero-copy)
+                    const transferBuffer = imageData.data.buffer;
                     const result = await new Promise<{ dataUrl: string; width: number; height: number }>(
                         (resolve, reject) => {
-                            const handler = (e: MessageEvent) => {
-                                const msg = e.data;
-                                if (msg.pageIndex === i) {
-                                    worker.removeEventListener("message", handler);
-                                    if (msg.type === "PAGE_DONE") {
-                                        resolve({ dataUrl: msg.dataUrl, width: msg.width, height: msg.height });
-                                    } else if (msg.type === "PAGE_ERROR") {
-                                        reject(new Error(msg.error));
-                                    }
-                                }
-                            };
-                            worker.addEventListener("message", handler);
-                            worker.postMessage({ type: "PROCESS_PAGE", pageIndex: i, imageData, config });
+                            // C3: Register in the map BEFORE posting the message
+                            pendingPages.current.set(i, { resolve, reject });
+                            worker.postMessage(
+                                { type: "PROCESS_PAGE", pageIndex: i, imageData, config },
+                                [transferBuffer] // C5: zero-copy transfer
+                            );
                         }
                     );
 
@@ -212,7 +298,7 @@ export function usePdfProcessor() {
                     dataUrl: p.dataUrl,
                     width: p.width,
                     height: p.height,
-                    dpi: state.dpi,
+                    dpi: dpiRef.current,
                 }));
                 const pdfBytes = await assemblePDF(assemblyInput);
 
@@ -253,8 +339,7 @@ export function usePdfProcessor() {
                     if (!downloadRes.ok) throw new Error("No se pudo obtener la URL de descarga.");
                     const { downloadUrl } = await downloadRes.json();
                     finalDownloadUrl = downloadUrl;
-                } catch (uploadErr) {
-                    console.warn("Storage no configurado o falló, usando descarga local:", uploadErr);
+                } catch {
                     // Fallback to local Object URL if R2 is not configured
                     finalDownloadUrl = URL.createObjectURL(pdfBlob);
                 }
@@ -273,7 +358,7 @@ export function usePdfProcessor() {
                 }));
             }
         },
-        [state.mode, state.dpi, ensureWorker]
+        [ensureWorker] // A4: no longer depends on state.mode or state.dpi
     );
 
     return { state, processFile, setMode, setDpi, reset };

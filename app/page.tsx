@@ -40,13 +40,21 @@ const MODES: { id: ProcessingMode; label: string; desc: string; emoji: string }[
 ];
 
 // ── Countdown hook ────────────────────────────────────────────────────────────
-function useCountdown(startSeconds: number) {
-  const [remaining, setRemaining] = useState(startSeconds);
+// Uses a ref for the start time so re-renders never reset the counter.
+function useCountdown(totalSeconds: number) {
+  const startedAt = useRef<number>(Date.now());
+  const [remaining, setRemaining] = useState(totalSeconds);
   useEffect(() => {
-    if (remaining <= 0) return;
-    const id = setInterval(() => setRemaining((r) => Math.max(0, r - 1)), 1000);
+    startedAt.current = Date.now();
+    const id = setInterval(() => {
+      const elapsed = Math.floor((Date.now() - startedAt.current) / 1000);
+      const left = Math.max(0, totalSeconds - elapsed);
+      setRemaining(left);
+      if (left === 0) clearInterval(id);
+    }, 1000);
     return () => clearInterval(id);
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []); // intentional: run only once on mount, startedAt ref handles resets
   const m = Math.floor(remaining / 60).toString().padStart(2, "0");
   const s = (remaining % 60).toString().padStart(2, "0");
   return `${m}:${s}`;

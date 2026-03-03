@@ -110,10 +110,11 @@ function removeScannerBorders(bin) {
     const cbData = confirmedBorders.data;
     const cbStep = confirmedBorders.step[0];
 
-    // Allocate memory for BFS tracking
+    // Two Uint8 arrays: visited flag + a staging mask for the current component.
+    // We write to staging first; only copy to confirmed if it passes the filter.
     const visited = new Uint8Array(rows * cols);
-    const queue = new Int32Array(rows * cols);
-    const component = new Int32Array(rows * cols);
+    const queue = new Int32Array(rows * cols); // pixel indices for BFS queue
+    const stagingData = new Uint8Array(rows * cols); // staging for current component
 
     const edgeMarginX = Math.round(cols * 0.03);
     const edgeMarginY = Math.round(rows * 0.03);
@@ -128,10 +129,10 @@ function removeScannerBorders(bin) {
             if (data[y * step + x] === 255 && visited[flatIdx] === 0) {
                 // Start BFS for a new component
                 let qHead = 0, qTail = 0;
-                let cTail = 0;
 
                 queue[qTail++] = flatIdx;
                 visited[flatIdx] = 1;
+                stagingData[flatIdx] = 255; // draw on staging immediately
 
                 let minX = x, maxX = x;
                 let minY = y, maxY = y;
@@ -139,8 +140,6 @@ function removeScannerBorders(bin) {
 
                 while (qHead < qTail) {
                     const curr = queue[qHead++];
-                    component[cTail++] = curr;
-
                     const cy = (curr / cols) | 0;
                     const cx = curr % cols;
 
@@ -155,61 +154,49 @@ function removeScannerBorders(bin) {
                         }
                     }
 
-                    // 4-way neighbors (manually unrolled for performance)
+                    // 4-way neighbors (unrolled for performance)
                     if (cy > 0) {
-                        const ny = cy - 1;
-                        if (data[ny * step + cx] === 255) {
-                            const nIdx = ny * cols + cx;
-                            if (visited[nIdx] === 0) {
-                                visited[nIdx] = 1; queue[qTail++] = nIdx;
-                            }
+                        const ny = cy - 1; const nIdx = ny * cols + cx;
+                        if (data[ny * step + cx] === 255 && visited[nIdx] === 0) {
+                            visited[nIdx] = 1; stagingData[nIdx] = 255; queue[qTail++] = nIdx;
                         }
                     }
                     if (cy < rows - 1) {
-                        const ny = cy + 1;
-                        if (data[ny * step + cx] === 255) {
-                            const nIdx = ny * cols + cx;
-                            if (visited[nIdx] === 0) {
-                                visited[nIdx] = 1; queue[qTail++] = nIdx;
-                            }
+                        const ny = cy + 1; const nIdx = ny * cols + cx;
+                        if (data[ny * step + cx] === 255 && visited[nIdx] === 0) {
+                            visited[nIdx] = 1; stagingData[nIdx] = 255; queue[qTail++] = nIdx;
                         }
                     }
                     if (cx > 0) {
-                        const nx = cx - 1;
-                        if (data[cy * step + nx] === 255) {
-                            const nIdx = cy * cols + nx;
-                            if (visited[nIdx] === 0) {
-                                visited[nIdx] = 1; queue[qTail++] = nIdx;
-                            }
+                        const nx = cx - 1; const nIdx = cy * cols + nx;
+                        if (data[cy * step + nx] === 255 && visited[nIdx] === 0) {
+                            visited[nIdx] = 1; stagingData[nIdx] = 255; queue[qTail++] = nIdx;
                         }
                     }
                     if (cx < cols - 1) {
-                        const nx = cx + 1;
-                        if (data[cy * step + nx] === 255) {
-                            const nIdx = cy * cols + nx;
-                            if (visited[nIdx] === 0) {
-                                visited[nIdx] = 1; queue[qTail++] = nIdx;
-                            }
+                        const nx = cx + 1; const nIdx = cy * cols + nx;
+                        if (data[cy * step + nx] === 255 && visited[nIdx] === 0) {
+                            visited[nIdx] = 1; stagingData[nIdx] = 255; queue[qTail++] = nIdx;
                         }
                     }
                 }
 
                 // 4. Evaluate component shape
-                if (touchesEdge) {
-                    const width = maxX - minX + 1;
-                    const height = maxY - minY + 1;
-                    const area = cTail;
+                const width = maxX - minX + 1;
+                const height = maxY - minY + 1;
+                const area = qTail; // number of pixels visited = component area
 
-                    // Is it a scanner artifact? (long line OR massive corner blob)
-                    if (width > threshWidth || height > threshHeight || area > threshArea) {
-                        // 5. Confirmed artifact! Draw its exact pixels onto the confirmed mask
-                        for (let i = 0; i < cTail; i++) {
-                            const idx = component[i];
-                            const cy = (idx / cols) | 0;
-                            const cx = idx % cols;
-                            cbData[cy * cbStep + cx] = 255;
-                        }
+                const isArtifact = touchesEdge && (
+                    width > threshWidth || height > threshHeight || area > threshArea
+                );
+
+                // Commit or clear staging pixels
+                for (let si = 0; si < qTail; si++) {
+                    const idx = queue[si];
+                    if (isArtifact) {
+                        cbData[(idx / cols | 0) * cbStep + idx % cols] = 255;
                     }
+                    stagingData[idx] = 0; // reset staging for next component
                 }
             }
         }
