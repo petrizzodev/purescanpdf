@@ -73,22 +73,19 @@ function forceWhiteAboveThreshold(mat, threshold) {
     mask.delete();
 }
 
-// ─── Border artifact removal via Morphological Flood Fill ───────────────────
+// ─── Border artifact removal via Connected Component Filtering ──────────────
 //
 // ALGORITHM (Flawless solution for scanner borders):
 //   1. Invert the binary image (ink/borders = white, paper = black).
 //   2. Apply a 5x5 Erode. Thin text completely vanishes! Thick scanner
 //      borders shrink slightly but survive intact.
-//   3. Perform a Flood Fill (BFS) starting from the absolute image edges,
-//      WALKING ONLY ON the surviving thick pixels in the eroded mask.
-//      This isolates ONLY thick borders connected to the outside edge, leaving
-//      thick central noise (like big photos or bold text blocks) perfectly safe!
-//   4. Dilate the isolated outline (15x15) to cover its blurry edges.
-//   5. Erase these confirmed areas from the original image (paint them white).
-//   
-//   Because we only walk the *border lines* themselves and don't blindly
-//   fill their bounding boxes or hard-wipe fixed margins, whole pages 
-//   will never be erased and corners containing text will never be cut!
+//   3. Find all Connected Components (using a custom JS BFS) of the surviving thick pixels.
+//   4. For each component, check:
+//      - Does any part of it touch the outer 3% margin of the image?
+//      - Is it structurally a scanner artifact? (width OR height > 20% of page, OR area > 0.2%)
+//   5. If so, its exact pixels are drawn to a confirmed mask.
+//   6. Dilate the mask (7x7) to undo the erosion padding and cover blurry fringes.
+//   7. Erase these confirmed areas from the original image (paint white).
 //
 function removeScannerBorders(bin) {
     const rows = bin.rows;
@@ -105,69 +102,127 @@ function removeScannerBorders(bin) {
     erodeKernel.delete();
     inv.delete();
 
-    // 3. BFS (Flood Fill) to find thick blobs connected to the edges.
+    // 3. Custom Connected Components Analysis
     const step = thickMask.step[0];
     const data = thickMask.data;
 
-    // Create an empty mask for the confirmed borders
     const confirmedBorders = cv.Mat.zeros(rows, cols, cv.CV_8UC1);
     const cbData = confirmedBorders.data;
     const cbStep = confirmedBorders.step[0];
 
+    // Allocate memory for BFS tracking
+    const visited = new Uint8Array(rows * cols);
     const queue = new Int32Array(rows * cols);
-    let qHead = 0, qTail = 0;
+    const component = new Int32Array(rows * cols);
 
-    function tryEnqueue(y, x) {
-        if (y < 0 || y >= rows || x < 0 || x >= cols) return;
-        const flatIdx = y * cols + x;
-        // If already visited/confirmed, skip
-        if (cbData[y * cbStep + x] === 255) return;
-        // If it's NOT a thick border pixel in our eroded mask, skip
-        if (data[y * step + x] === 0) return;
+    const edgeMarginX = Math.round(cols * 0.03);
+    const edgeMarginY = Math.round(rows * 0.03);
+    const threshWidth = cols * 0.20;
+    const threshHeight = rows * 0.20;
+    const threshArea = (rows * cols) * 0.002;
 
-        // Mark as confirmed and queue it
-        cbData[y * cbStep + x] = 255;
-        queue[qTail++] = flatIdx;
-    }
+    for (let y = 0; y < rows; y++) {
+        for (let x = 0; x < cols; x++) {
+            const flatIdx = y * cols + x;
 
-    // Seed from the outer 5% edge margin to catch thick borders offset by white camera frames
-    const edgeMarginX = Math.round(cols * 0.05);
-    const edgeMarginY = Math.round(rows * 0.05);
+            if (data[y * step + x] === 255 && visited[flatIdx] === 0) {
+                // Start BFS for a new component
+                let qHead = 0, qTail = 0;
+                let cTail = 0;
 
-    // Left and Right 5% margins
-    for (let bX = 0; bX < edgeMarginX; bX++) {
-        for (let y = 0; y < rows; y++) {
-            tryEnqueue(y, bX);
-            tryEnqueue(y, cols - 1 - bX);
+                queue[qTail++] = flatIdx;
+                visited[flatIdx] = 1;
+
+                let minX = x, maxX = x;
+                let minY = y, maxY = y;
+                let touchesEdge = false;
+
+                while (qHead < qTail) {
+                    const curr = queue[qHead++];
+                    component[cTail++] = curr;
+
+                    const cy = (curr / cols) | 0;
+                    const cx = curr % cols;
+
+                    if (cx < minX) minX = cx;
+                    if (cx > maxX) maxX = cx;
+                    if (cy < minY) minY = cy;
+                    if (cy > maxY) maxY = cy;
+
+                    if (!touchesEdge) {
+                        if (cx < edgeMarginX || cx >= cols - edgeMarginX || cy < edgeMarginY || cy >= rows - edgeMarginY) {
+                            touchesEdge = true;
+                        }
+                    }
+
+                    // 4-way neighbors (manually unrolled for performance)
+                    if (cy > 0) {
+                        const ny = cy - 1;
+                        if (data[ny * step + cx] === 255) {
+                            const nIdx = ny * cols + cx;
+                            if (visited[nIdx] === 0) {
+                                visited[nIdx] = 1; queue[qTail++] = nIdx;
+                            }
+                        }
+                    }
+                    if (cy < rows - 1) {
+                        const ny = cy + 1;
+                        if (data[ny * step + cx] === 255) {
+                            const nIdx = ny * cols + cx;
+                            if (visited[nIdx] === 0) {
+                                visited[nIdx] = 1; queue[qTail++] = nIdx;
+                            }
+                        }
+                    }
+                    if (cx > 0) {
+                        const nx = cx - 1;
+                        if (data[cy * step + nx] === 255) {
+                            const nIdx = cy * cols + nx;
+                            if (visited[nIdx] === 0) {
+                                visited[nIdx] = 1; queue[qTail++] = nIdx;
+                            }
+                        }
+                    }
+                    if (cx < cols - 1) {
+                        const nx = cx + 1;
+                        if (data[cy * step + nx] === 255) {
+                            const nIdx = cy * cols + nx;
+                            if (visited[nIdx] === 0) {
+                                visited[nIdx] = 1; queue[qTail++] = nIdx;
+                            }
+                        }
+                    }
+                }
+
+                // 4. Evaluate component shape
+                if (touchesEdge) {
+                    const width = maxX - minX + 1;
+                    const height = maxY - minY + 1;
+                    const area = cTail;
+
+                    // Is it a scanner artifact? (long line OR massive corner blob)
+                    if (width > threshWidth || height > threshHeight || area > threshArea) {
+                        // 5. Confirmed artifact! Draw its exact pixels onto the confirmed mask
+                        for (let i = 0; i < cTail; i++) {
+                            const idx = component[i];
+                            const cy = (idx / cols) | 0;
+                            const cx = idx % cols;
+                            cbData[cy * cbStep + cx] = 255;
+                        }
+                    }
+                }
+            }
         }
-    }
-    // Top and Bottom 5% margins (avoiding double-checking the corners)
-    for (let bY = 0; bY < edgeMarginY; bY++) {
-        for (let x = edgeMarginX; x < cols - edgeMarginX; x++) {
-            tryEnqueue(bY, x);
-            tryEnqueue(rows - 1 - bY, x);
-        }
-    }
-
-    // BFS Expansion
-    while (qHead < qTail) {
-        const flatIdx = queue[qHead++];
-        const y = (flatIdx / cols) | 0;
-        const x = flatIdx % cols;
-        tryEnqueue(y - 1, x);
-        tryEnqueue(y + 1, x);
-        tryEnqueue(y, x - 1);
-        tryEnqueue(y, x + 1);
     }
     thickMask.delete();
 
-    // 4. Dilate the confirmed outline borders to cover blurry fringes.
-    // The 5x5 erosion shrank them, so we dilate 15x15 to pad them back + 5px radius.
-    const dilateKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(15, 15));
+    // 6. Dilate the confirmed borders to undo erosion and cover blurry fringes.
+    // We lost 2px on each side during 5x5 erode, so 7x7 dilate restores them + 1px safety margin.
+    const dilateKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(7, 7));
     cv.dilate(confirmedBorders, confirmedBorders, dilateKernel);
     dilateKernel.delete();
 
-    // 5. Anywhere the confirmedBorders mask is 255, paint the original image pure white
+    // 7. Anywhere the confirmedBorders mask is 255, paint the original image pure white
     bin.setTo(new cv.Scalar(255), confirmedBorders);
 
     // Cleanup
